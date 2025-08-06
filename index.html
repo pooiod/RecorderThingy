@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>MP3 Voice Editor w/ Bass Clipping</title>
+
+  <!-- Font Awesome -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css"/>
+
+  <style>
+    * { box-sizing: border-box }
+    body {
+      margin:0; padding:30px 20px;
+      font-family:'Segoe UI',sans-serif;
+      background:linear-gradient(145deg,#1f005c,#5b0060);
+      color:#fff; display:flex; flex-direction:column; align-items:center;
+      min-height:100vh;
+    }
+    h1 { text-align:center; margin-bottom:20px }
+    .recorder {
+      background:rgba(255,255,255,0.08);
+      padding:20px; border-radius:16px;
+      width:100%; max-width:400px;
+      box-shadow:0 8px 24px rgba(0,0,0,0.3);
+    }
+    canvas {
+      width:100%; height:80px;
+      background:rgba(0,0,0,0.2);
+      border-radius:8px; margin-bottom:16px;
+    }
+    .controls {
+      display:flex; justify-content:space-between; margin-bottom:16px;
+    }
+    button {
+      width:60px; height:60px; font-size:22px;
+      border:none; border-radius:50%;
+      background:rgba(255,255,255,0.15);
+      color:white; cursor:pointer;
+    }
+    button:disabled { opacity:0.4; cursor:not-allowed }
+    .slider-group {
+      margin:12px 0;
+    }
+    .slider-group label {
+      display:block; font-size:14px; margin-bottom:4px;
+    }
+    .slider-inputs {
+      display:flex; gap:8px; align-items:center;
+    }
+    .slider-inputs input[type="range"] {
+      flex:1;
+    }
+    .slider-inputs input[type="number"] {
+      width:60px; padding:4px; border-radius:4px;
+      border:none; text-align:center;
+    }
+    #fileInput {
+      width:100%; margin-bottom:16px;
+      color:#333; padding:6px;
+      border-radius:4px; border:none;
+    }
+    audio {
+      width:100%; margin-top:10px;
+      filter:drop-shadow(0 0 4px #000);
+    }
+  </style>
+</head>
+<body>
+  <h1>🎛️ MP3 Voice Editor</h1>
+
+  <div class="recorder">
+    <input type="file" id="fileInput" accept="audio/*"/>
+
+    <canvas id="waveform"></canvas>
+
+    <div class="controls">
+      <button id="recordBtn" title="Record"><i class="fa-solid fa-circle-dot"></i></button>
+      <button id="playBtn"   title="Play/Stop" disabled><i class="fa-solid fa-play"></i></button>
+      <button id="saveBtn"   title="Save"      disabled><i class="fa-solid fa-download"></i></button>
+    </div>
+
+    <!-- Volume -->
+    <div class="slider-group">
+      <label for="volumeSlider">Volume</label>
+      <div class="slider-inputs">
+        <input type="range" id="volumeSlider" min="0" max="10" step="0.01" value="1"/>
+        <input type="number" id="volumeInput" step="0.01" value="1"/>
+      </div>
+    </div>
+
+    <!-- Bass -->
+    <div class="slider-group">
+      <label for="bassSlider">Bass Boost (dB)</label>
+      <div class="slider-inputs">
+        <input type="range" id="bassSlider" min="-20" max="40" step="0.1" value="0"/>
+        <input type="number" id="bassInput" step="0.1" value="0"/>
+      </div>
+    </div>
+
+    <!-- Bass Clipping Threshold -->
+    <div class="slider-group">
+      <label for="clipSlider">Bass Clipping Threshold (0–1)</label>
+      <div class="slider-inputs">
+        <input type="range" id="clipSlider" min="0" max="1" step="0.01" value="1"/>
+        <input type="number" id="clipInput" step="0.01" min="0" max="1" value="1"/>
+      </div>
+    </div>
+
+    <audio id="player" controls></audio>
+  </div>
+
+  <!-- LameJS -->
+  <script src="https://unpkg.com/lamejs@1.2.0/lame.min.js"></script>
+  <script>
+    // UI refs
+    const fileIn     = document.getElementById('fileInput');
+    const recordBtn  = document.getElementById('recordBtn');
+    const playBtn    = document.getElementById('playBtn');
+    const saveBtn    = document.getElementById('saveBtn');
+    const player     = document.getElementById('player');
+    const canvas     = document.getElementById('waveform');
+    const ctx        = canvas.getContext('2d');
+
+    const volumeSlider = document.getElementById('volumeSlider');
+    const volumeInput  = document.getElementById('volumeInput');
+    const bassSlider   = document.getElementById('bassSlider');
+    const bassInput    = document.getElementById('bassInput');
+    const clipSlider   = document.getElementById('clipSlider');
+    const clipInput    = document.getElementById('clipInput');
+
+    // audio state
+    let audioCtx, analyser, sourceNode, scriptNode;
+    let recChunks = [], recLen = 0, dataArray;
+    let originalBuffer = null, editedBlob = null;
+    let isRecording = false, isPlaying = false;
+
+    // draw waveform
+    function drawWave() {
+      analyser.getByteTimeDomainData(dataArray);
+      ctx.fillStyle = '#00000033';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#fff';
+      ctx.beginPath();
+      const slice = canvas.width / dataArray.length;
+      let x = 0;
+      for (let v of dataArray) {
+        const y = (v / 128.0) * (canvas.height / 2);
+        if (x === 0) ctx.moveTo(x, y);
+        else         ctx.lineTo(x, y);
+        x += slice;
+      }
+      ctx.lineTo(canvas.width, canvas.height/2);
+      ctx.stroke();
+      requestAnimationFrame(drawWave);
+    }
+
+    // merge and PCM helpers
+    function mergeBuf(chunks,len){
+      const out = new Float32Array(len);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.length; }
+      return out;
+    }
+    function f2pcm(input){
+      const out = new Int16Array(input.length);
+      for (let i=0; i<input.length; i++){
+        let s = Math.max(-1, Math.min(1, input[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return out;
+    }
+
+    // MP3 encode
+    function encodeMP3(buffer){
+      const sr = buffer.sampleRate;
+      const enc = new lamejs.Mp3Encoder(1, sr, 128);
+      const pcm = f2pcm(buffer.getChannelData(0));
+      const pieces = [];
+      for (let i=0; i<pcm.length; i+=1152) {
+        const slice = pcm.subarray(i, i+1152);
+        const mp3buf = enc.encodeBuffer(slice);
+        if (mp3buf.length) pieces.push(mp3buf);
+      }
+      const tail = enc.flush();
+      if (tail.length) pieces.push(tail);
+      return new Blob(pieces, { type:'audio/mp3' });
+    }
+
+    // makeClipper now takes an AudioContext-like object
+    function makeClipper(ctx, threshold) {
+      const curve = new Float32Array(65536);
+      for (let i = 0; i < curve.length; i++) {
+        const x = (i / curve.length) * 2 - 1;
+        if (x > threshold)       curve[i] = threshold;
+        else if (x < -threshold) curve[i] = -threshold;
+        else                     curve[i] = x;
+      }
+      const ws = ctx.createWaveShaper();
+      ws.curve = curve;
+      return ws;
+    }
+
+    // process: bass → clip → volume → encode
+    async function processAll(){
+      if (!originalBuffer) return;
+      const vol   = parseFloat(volumeSlider.value);
+      const bass  = parseFloat(bassSlider.value);
+      const clipT = parseFloat(clipSlider.value);
+
+      const offCtx = new OfflineAudioContext(1, originalBuffer.length, originalBuffer.sampleRate);
+      const src    = offCtx.createBufferSource();
+      src.buffer   = originalBuffer;
+
+      const shelf = offCtx.createBiquadFilter();
+      shelf.type       = 'lowshelf';
+      shelf.frequency.value = 200;
+      shelf.gain.value      = bass;
+
+      const clipper = makeClipper(offCtx, clipT);
+
+      const gain = offCtx.createGain();
+      gain.gain.value = vol;
+
+      src.connect(shelf);
+      shelf.connect(clipper);
+      clipper.connect(gain);
+      gain.connect(offCtx.destination);
+
+      src.start();
+      const rendered = await offCtx.startRendering();
+      editedBlob = encodeMP3(rendered);
+      player.src = URL.createObjectURL(editedBlob);
+    }
+
+    // link sliders ↔ inputs
+    function link(slider,input,min,max){
+      slider.oninput = () => {
+        input.value = slider.value;
+        processAll();
+      };
+      input.onchange = () => {
+        let v = parseFloat(input.value);
+        if (isNaN(v)) v = slider.value;
+        v = Math.min(Math.max(v, min), max);
+        slider.value = input.value = v;
+        processAll();
+      };
+    }
+    link(volumeSlider, volumeInput, 0, 10);
+    link(bassSlider,   bassInput,   -20,40);
+    link(clipSlider,   clipInput,    0,1);
+
+    // file upload
+    fileIn.onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const ab = await file.arrayBuffer();
+      const ac = new AudioContext();
+      originalBuffer = await ac.decodeAudioData(ab);
+      ac.close();
+      processAll();
+      playBtn.disabled = saveBtn.disabled = false;
+    };
+
+    // recording
+    async function startRec(){
+      const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      audioCtx   = new AudioContext();
+      sourceNode = audioCtx.createMediaStreamSource(stream);
+      analyser   = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      dataArray = new Uint8Array(analyser.fftSize);
+      sourceNode.connect(analyser);
+
+      scriptNode = audioCtx.createScriptProcessor(4096,1,1);
+      sourceNode.connect(scriptNode);
+      scriptNode.connect(audioCtx.destination);
+      scriptNode.onaudioprocess = e => {
+        recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        recLen += e.inputBuffer.getChannelData(0).length;
+      };
+      drawWave();
+    }
+    function stopRec(){
+      scriptNode.disconnect();
+      sourceNode.disconnect();
+      analyser.disconnect();
+      const pcm = mergeBuf(recChunks, recLen);
+      const buf = audioCtx.createBuffer(1, pcm.length, audioCtx.sampleRate);
+      buf.copyToChannel(pcm, 0, 0);
+      originalBuffer = buf;
+      processAll();
+      playBtn.disabled = saveBtn.disabled = false;
+      recChunks = []; recLen = 0;
+      audioCtx.close();
+    }
+
+    recordBtn.onclick = async () => {
+      if (!isRecording) {
+        isRecording = true;
+        recordBtn.innerHTML = '<i class="fa-solid fa-stop"></i>';
+        playBtn.disabled = saveBtn.disabled = true;
+        await startRec();
+      } else {
+        isRecording = false;
+        recordBtn.innerHTML = '<i class="fa-solid fa-circle-dot"></i>';
+        stopRec();
+      }
+    };
+
+    // play/stop
+    playBtn.onclick = () => {
+      if (!editedBlob) return;
+      if (!isPlaying) {
+        player.play();
+        playBtn.innerHTML = '<i class="fa-solid fa-stop"></i>';
+      } else {
+        player.pause();
+        player.currentTime = 0;
+        playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+      }
+      isPlaying = !isPlaying;
+    };
+    player.onended = () => {
+      isPlaying = false;
+      playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+    };
+
+    // save
+    saveBtn.onclick = () => {
+      if (!editedBlob) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(editedBlob);
+      a.download = 'edited_recording.mp3';
+      a.click();
+    };
+  </script>
+</body>
+</html>
